@@ -52,7 +52,7 @@ PY
 case "$PYTHON_VERSION" in
   3.11|3.12|3.13) ;;
   *)
-    echo "ERROR: ${PYTHON_BIN} is Python ${PYTHON_VERSION}; StemDeck runtime builds require Python 3.11-3.13." >&2
+    echo "ERROR: ${PYTHON_BIN} is Python ${PYTHON_VERSION}; runtime builds require Python 3.11-3.13 (pyproject.toml requires-python)." >&2
     echo "Set PYTHON_BIN=/path/to/python3.12 or PYTHON_BIN=/path/to/python3.11." >&2
     exit 1
     ;;
