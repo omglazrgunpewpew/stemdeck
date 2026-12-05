@@ -3,16 +3,24 @@ import {
   jobDetailEl, jobCancelBtn, progressEl, titleEl, bpmChip, keyChip,
   eventSource, setEventSource, setCurrentJobId,
   foregroundJobId, setForegroundJobId,
-  audioEngine, multitrack,
-  selectedStems, vocalSplitMode,
+  selectedStems, currentJobId,
 } from "./state.js";
-import { destroyPlayer, wireUpAudio, setWaveformLoading, updateFooterTrack } from "./player.js";
+import { destroyPlayer, wireUpAudio, setWaveformLoading } from "./player.js";
+import { prepareLayout, waitForSplit, layoutState } from "./modeStems.js";
+import { extractAsVersion } from "./versions.js";
+import { showTrackNote } from "./capture/takeLanes.js";
 import { notifyFailure, dismissFailuresByJobId } from "./notifications.js";
 import { getStagePhrases } from "./phrases.js";
-import { addTrackToLibrary, setCurrentTrack, updateTrackStatus, applyStemPresenceCards } from "./catalog.js";
+import { getCurrentTrackInfo, findDoneTrackBySource, openTrackInStudio, addTrackToLibrary, setCurrentTrack, updateTrackStatus, applyStemPresenceCards, paintTrackLoudnessNote, libraryAudioTags, libraryArtist, libraryIdentity, libraryWork, paintFinishedTrackNames, armAutoOpen, setTrackVocalSplit, trackSourceUrl } from "./catalog.js";
+import { splitReason, splitReasonText, noteSplitOutcome, effectiveVocalSplitMode } from "./vocalSplitState.js";
+import { reloadKeepingPlace } from "./reloadPlace.js";
 import { initSections } from "./sections.js";
+import { initTimelineTags } from "./timelineTags.js";
 import { importPlaylist, looksLikePlaylist } from "./playlist.js";
 import { t } from "./i18n.js";
+import { formatKey } from "./keyLabel.js";
+import { JOB_BUSY, errorReason, importFailure, responseErrorMessage } from "./errorReason.js";
+import { isReimportableSource } from "./utils.js";
 
 // Playful stage label rotation (Claude-Code-style flair). The backend
 // emits truthful stage strings; we surface them in the small #job-detail
@@ -23,37 +31,182 @@ let lastStatus = null;
 let jobPollTimerId = null;
 const renderedJobs = new Set();
 const jobSources = new Map();
-// On-demand lead/backing vocal split (#275): which jobs asked for it at
-// submit time (via the Extract bar's Vocals "Combined / Lead + Backing" toggle).
-// Exported so catalog.js's completeSettledJob (the background-job path --
-// there is no per-job SSE stream for those) can trigger it too, via
-// runVocalSplitIfWanted below. Only covers the primary single-file/single-URL
-// and batch-upload submit paths -- "Sync again" restores and playlist
-// imports don't carry this choice.
-export const jobVocalSplitModes = new Map();
-// Guards against double-firing the split POST if a job's "done" state is
-// somehow observed twice (e.g. a late SSE frame after the queue already
-// settled it) -- the split is expensive, so this must stay a hard one-shot.
-const splitAutoTriggered = new Set();
+// The split each job's "done" state started here, by job id. A job's "done"
+// state is observed twice when it has both a per-job stream and a queue row
+// (a "Sync again" restore): the split is expensive, so it stays a hard
+// one-shot, and the second caller gets the first one's result rather than
+// the state from before the split.
+const splitRuns = new Map();
 
-// Fires the on-demand vocal split (#275) for a job that finished with the
-// Extract bar's "Lead + Backing" toggle on, then refreshes the library cache
-// (catalog.js's openTrack reads a locally cached stem list, which otherwise
-// stays stale after a job's stems change post-completion). Returns the job's
-// state after the split (or the original state, unchanged, if the split
-// wasn't requested/needed/possible) -- callers use the return value rather
-// than assuming their own `state` is still current.
+// Lead + Backing goes with the job (#848): the server keeps it as
+// vocal_split_wanted, so the split is still asked for after a reload, a
+// restart or from a second window, none of which this page's memory survives.
+// Playlist imports do not send it.
+function wantsVocalSplit() {
+  return selectedStems.has("vocals") && effectiveVocalSplitMode() === "split";
+}
+
+// Fires the on-demand vocal split (#275) for a job that was submitted with
+// the Extract bar's "Lead + Backing" toggle on, then refreshes the library
+// cache (catalog.js's openTrack reads a locally cached stem list, which
+// otherwise stays stale after a job's stems change post-completion). Called
+// by both completion paths: catalog.js's completeSettledJob (background jobs,
+// and every job a reloaded page finds still marked as processing) and
+// finishDoneJob below. Returns the job's state after the split (or the
+// original state, unchanged, if the split wasn't requested/needed/possible) --
+// callers use the return value rather than assuming their own `state` is
+// still current.
 export async function runVocalSplitIfWanted(state) {
-  if (state.status !== "done" || splitAutoTriggered.has(state.job_id)) return state;
-  const wantsSplit = jobVocalSplitModes.get(state.job_id) === "split";
+  if (state.status !== "done" || !state.vocal_split_wanted) return state;
+  if (splitRuns.has(state.job_id)) return splitRuns.get(state.job_id);
   const hasVocals = (state.stems || []).some((s) => s.name === "vocals");
-  const alreadySplit = state.vocal_split === "done";
-  if (!wantsSplit || !hasVocals || alreadySplit) return state;
-  splitAutoTriggered.add(state.job_id);
-  if (state.job_id === foregroundJobId) setWaveformLoading(true, "Splitting lead/backing vocals…");
+  if (!hasVocals || state.vocal_split === "done") return state;
+  // It already failed where no page was there to say so (a window that was
+  // closed, a restart during the split): said now, with Try again.
+  if (state.vocal_split === "error") {
+    splitRuns.set(state.job_id, Promise.resolve(state));
+    reportSplitFailure(state, state.vocal_split_reason);
+    return state;
+  }
+  if (state.job_id === foregroundJobId) setWaveformLoading(true, t("stems.splitRunning"));
+  const run = startSplit(state);
+  splitRuns.set(state.job_id, run);
+  return run;
+}
+
+// The split this page runs for each job, only while it runs.
+const splitsRunning = new Map();
+
+function startSplit(state) {
+  const run = runVocalSplit(state);
+  splitsRunning.set(state.job_id, run);
+  run.then(() => {
+    if (splitsRunning.get(state.job_id) === run) splitsRunning.delete(state.job_id);
+  });
+  return run;
+}
+
+// Songs whose running split this page follows for their lanes.
+const splitFollows = new Set();
+// Foreground imports whose song finishDoneJob loads once their split ends.
+const finishingJobs = new Set();
+
+/**
+ * The open song was loaded while its Lead + Backing split runs. When the split
+ * ends, the song reloads once with its place kept, if it is still the song
+ * open and still shows the split as running: it then has the pair, or the
+ * Stems control says why not. A split this page runs is awaited, and reports
+ * its own failure; one run elsewhere (this page before a reload, a second
+ * window) is polled. The foreground import loads its song itself
+ * (finishDoneJob), and a split the Stems control asked for reloads the song
+ * itself, after which it no longer shows as running.
+ */
+export function followVocalSplit(jobId) {
+  if (splitFollows.has(jobId)) return;
+  splitFollows.add(jobId);
+  const run = splitsRunning.get(jobId);
+  // Resolves why the split failed, or null.
+  const ended = run ? run.then(() => null) : waitForSplit(jobId).then(([, reason]) => reason);
+  ended.then((failed) => {
+    splitFollows.delete(jobId);
+    const shown = layoutState();
+    if (shown.jobId !== jobId || shown.splitState !== "running" || finishingJobs.has(jobId)) return;
+    if (failed) reportSplitFailure({ job_id: jobId }, failed);
+    reloadKeepingPlace(jobId);
+  }).catch((err) => console.warn("[job] following the split failed:", err));
+}
+
+/**
+ * A Lead + Backing split that did not make its stems, said out loud (#832).
+ * The song is done and keeps one Vocals stem; this says that, why in one line,
+ * and offers Try again, which runs the split on the same song without an
+ * import. The card in the notification centre keeps it after the box is
+ * closed. A cancel is the person's own doing, so it gets neither. An Intel
+ * Mac gets no Try again: the split does not exist in that build.
+ */
+export function reportSplitFailure(state, code) {
+  const jobId = state.job_id;
+  const reason = splitReason(code);
+  noteSplitOutcome(reason);
+  // The song's library row keeps it, so the Stems popover says why on a reopen.
+  setTrackVocalSplit(jobId, "error", reason);
+  if (reason === "cancelled") return;
+  const title = state.title || getCurrentTrackInfo()?.title || t("job.processingTrackTitle");
+  const message = t("split.failed", { title });
+  const detail = splitReasonText(reason);
+  notifyFailure({ kind: "split", message, detail, context: { jobId, splitReason: reason } });
+  showError(message, detail, {
+    retry: false,
+    action:
+      reason === "unsupported_platform"
+        ? null
+        : { label: t("job.tryAgain"), className: "split-retry-btn", run: () => retryVocalSplit(jobId) },
+  });
+}
+
+/**
+ * Run the split again on a finished song: the notice's Try again (#832). The
+ * same request the import and the Stems popover send, so it queues behind a
+ * running import and is cancelled the same way. The open song reloads with
+ * its place kept when the pair is made.
+ */
+export async function retryVocalSplit(jobId) {
+  let state;
   try {
-    const res = await fetch(`/api/jobs/${state.job_id}/vocal-split`, { method: "POST" });
-    if (!(res.ok || res.status === 202)) return state;
+    const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { cache: "no-store" });
+    if (!res.ok) return;
+    state = await res.json();
+  } catch (e) {
+    console.warn("[job] could not read the song to split again:", e);
+    return;
+  }
+  if (state.status !== "done") return;
+  const open = jobId === currentJobId;
+  if (open) setWaveformLoading(true, t("stems.splitRunning"));
+  const finalState = await startSplit(state);
+  if (open && jobId === currentJobId) {
+    if (finalState.vocal_split === "done") reloadKeepingPlace(jobId);
+    else setWaveformLoading(false);
+  }
+}
+
+// POST the split and keep the library row current. Returns the job's state
+// after it, or `state` unchanged when the split did not run. A failure is
+// reported (reportSplitFailure); a song that is gone (404) is not a failure
+// of this one. A split already running (409: another window, or this page
+// before a reload) is waited for, and its outcome taken as this one's.
+async function runVocalSplit(state) {
+  let res;
+  try {
+    res = await fetch(`/api/jobs/${state.job_id}/vocal-split`, { method: "POST" });
+  } catch (e) {
+    console.warn("[job] vocal split failed:", e);
+    reportSplitFailure(state, "worker_failed");
+    return { ...state, vocal_split: "error", vocal_split_reason: "worker_failed" };
+  }
+  try {
+    if (res.status === 409) {
+      // Refused while the song's missing stems are extracted: nothing ran,
+      // so nothing failed. It says so, and the song stays as it was.
+      const body = await res.json().catch(() => null);
+      if (body?.code === JOB_BUSY) {
+        showError(t("library.songBusy"), null, { retry: false });
+        return state;
+      }
+      const [done, reason] = await waitForSplit(state.job_id);
+      if (!done) {
+        reportSplitFailure(state, reason);
+        return { ...state, vocal_split: "error", vocal_split_reason: reason };
+      }
+    } else if (!(res.ok || res.status === 202)) {
+      if (res.status === 404) return state;
+      const body = await res.json().catch(() => ({}));
+      const reason = splitReason(body?.vocal_split_reason);
+      reportSplitFailure(state, reason);
+      return { ...state, vocal_split: "error", vocal_split_reason: reason };
+    }
+    noteSplitOutcome(null);
+    dismissFailuresByJobId(state.job_id, "split");
     const r2 = await fetch(`/api/jobs/${state.job_id}`);
     if (!r2.ok) return state;
     const finalState = await r2.json();
@@ -75,9 +228,12 @@ export async function runVocalSplitIfWanted(state) {
       stemPresence: finalState.stem_presence,
       sections: finalState.sections,
       sectionsSource: finalState.sections_source,
-      sourceUrl: jobSources.get(finalState.job_id) || "",
+      // A Try again runs long after the import, when jobSources has nothing
+      // for the song: the row's own source keeps it matched to itself.
+      sourceUrl: jobSources.get(finalState.job_id) || trackSourceUrl(finalState.job_id),
       createdAt: finalState.created_at,
     });
+    setTrackVocalSplit(finalState.job_id, finalState.vocal_split || "done", null);
     return finalState;
   } catch (e) {
     console.warn("[job] vocal split failed:", e);
@@ -85,7 +241,7 @@ export async function runVocalSplitIfWanted(state) {
   }
 }
 
-const TERMINAL_STATUSES = new Set(["done", "error", "cancelled"]);
+const TERMINAL_STATUSES = new Set(["done", "error", "cancelled", "stopped"]);
 
 // Last library-visible values written per job, so a 4 Hz progress stream does
 // not re-run addTrackToLibrary (a full localStorage write plus a whole-sidebar
@@ -108,22 +264,14 @@ function setSubmitProcessing(processing) {
   // conditions from the other side.
   submitBtn.disabled = processing || selectedStems.size === 0;
   submitBtn.classList.toggle("loading", processing);
-  document.querySelector(".strip-sq-process")?.classList.toggle("loading", processing);
   const label = submitBtn.querySelector("span");
   // Back to the label the markup ships, not a second one that only exists
   // here. This restored t("job.process") -- "Process" -- while index.html
-  // starts the button as t("process.splitStems") -- "Split stems" -- so the
+  // starts the button as t("process.extractStems") -- "Extract stems" -- so the
   // first submit of a session renamed the button for good, on success as much
   // as on failure, and nothing put it back short of a reload or a language
   // switch (#635).
-  if (label) label.textContent = processing ? t("job.processing") : t("process.splitStems");
-}
-
-/** True when audio is loaded in the studio. Either engine counts: the Web Audio
- *  path sets audioEngine, the streaming path sets multitrack, and destroyPlayer
- *  clears both. Read at call time so the live bindings are current. */
-function studioHasTrack() {
-  return !!(audioEngine || multitrack);
+  if (label) label.textContent = processing ? t("job.processing") : t("process.extractStems");
 }
 
 function pickPhrase(status) {
@@ -164,37 +312,118 @@ function stopJobPolling() {
   }
 }
 
-// `retry` controls the button: "Try again" sends the user back to the URL field
-// to start a fresh import, which is right for an import failure and wrong for
-// anything else. Export failures pass retry:false and get a plain Dismiss, since
-// the error box has no other way to be cleared.
-export function showError(message, detail, { retry = true } = {}) {
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// A circled "!" in the danger colour, so the box reads as an error at a glance.
+function errorIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "error-icon");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const [tag, attrs] of [
+    ["circle", { cx: 12, cy: 12, r: 9.5 }],
+    ["line", { x1: 12, y1: 7.5, x2: 12, y2: 13 }],
+    ["line", { x1: 12, y1: 16.5, x2: 12, y2: 16.6 }],
+  ]) {
+    const part = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) part.setAttribute(k, String(v));
+    svg.append(part);
+  }
+  return svg;
+}
+
+function hideError() {
+  errorEl.classList.add("hidden");
+}
+
+// Escape closes the box too, as it closes every other popup. The box sits
+// above everything, so it is the one an Escape is for: heard first (capture,
+// on the window) and used up there, so the artist box or Settings open beneath
+// it stay open until a second Escape.
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (e.key !== "Escape" || errorEl.classList.contains("hidden")) return;
+    hideError();
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  },
+  true,
+);
+
+// `retry` adds "Try again", which sends the user back to the URL field to start
+// a fresh import: right for a failure that started there and wrong for anything
+// else. A failed link import's own Try again is retryImportAction below.
+// `action` ({ label, run, className }) is that button for anything else: it closes the
+// box and calls `run`, as the Lead + Backing notice does to split again (#832).
+// The close button is always there, so no failure can leave the box stuck open.
+export function showError(message, detail, { retry = true, action = null } = {}) {
   delete errorEl.dataset.kind; // see showPlaybackError
   errorEl.textContent = "";
   const msg = document.createElement("div");
   msg.className = "error-msg";
   msg.textContent = message;
   if (detail) {
-    // Classified cause from the backend (e.g. "out-of-memory — ..."), shown
-    // as a muted secondary line so failures are actionable, not opaque.
+    // The server's own words (for a failed import, what its error_detail says
+    // after the cause), shown as a muted secondary line under the sentence.
     const detailEl = document.createElement("div");
     detailEl.className = "error-detail";
     detailEl.textContent = detail;
     msg.appendChild(detailEl);
   }
-  const btn = document.createElement("button");
-  btn.className = "retry-btn";
-  btn.type = "button";
-  btn.textContent = retry ? t("job.tryAgain") : t("job.dismiss");
-  btn.addEventListener("click", () => {
-    errorEl.classList.add("hidden");
-    if (retry) {
+  const actions = document.createElement("div");
+  actions.className = "error-actions";
+  if (retry) {
+    const btn = document.createElement("button");
+    btn.className = "retry-btn";
+    btn.type = "button";
+    btn.textContent = t("job.tryAgain");
+    btn.addEventListener("click", () => {
+      hideError();
       urlInput.focus();
       urlInput.select();
-    }
-  });
-  errorEl.append(msg, btn);
+    });
+    actions.append(btn);
+  } else if (action?.label && typeof action.run === "function") {
+    const btn = document.createElement("button");
+    btn.className = action.className ? `retry-btn ${action.className}` : "retry-btn";
+    btn.type = "button";
+    btn.textContent = action.label;
+    btn.addEventListener("click", () => {
+      hideError();
+      action.run();
+    });
+    actions.append(btn);
+  }
+  const close = document.createElement("button");
+  close.className = "error-close";
+  close.type = "button";
+  close.textContent = String.fromCodePoint(0xd7);
+  close.title = t("job.dismiss");
+  close.setAttribute("aria-label", t("job.dismiss"));
+  close.addEventListener("click", hideError);
+  actions.append(close);
+  errorEl.append(errorIcon(), msg, actions);
   errorEl.classList.remove("hidden");
+}
+
+// Try again on a failed link import: the same link imported again, with the
+// same stems, as the library row's Try again does (#175). It used to put the
+// cursor in the link box, which a restore never fills, so a failed restore
+// had no retry. A failed job is replaced by the new one, so its card goes.
+function retryImportAction(url, options, failedJobId = null) {
+  return {
+    label: t("job.tryAgain"),
+    className: "import-retry-btn",
+    run: () => {
+      dismissFailuresByJobId(failedJobId);
+      importFromUrl(url, options);
+    },
+  };
 }
 
 function clearImportError() {
@@ -276,17 +505,12 @@ export function detachForegroundJob() {
 function applyStudioSummary(state) {
   const summaryKey = document.getElementById("summary-key");
   const summaryBpm = document.getElementById("summary-bpm");
-  const summaryScale = document.getElementById("summary-scale");
-  const summaryScaleName = document.getElementById("summary-scale-name");
   const summaryConfidence = document.getElementById("summary-confidence");
-  const summaryConfidenceLabel = document.getElementById("summary-confidence-label");
   const summaryLufs = document.getElementById("summary-lufs");
   const summaryPeak = document.getElementById("summary-peak");
   const summaryDuration = document.getElementById("summary-duration");
-  if (summaryKey && state.key) summaryKey.textContent = state.key;
+  if (summaryKey && state.key) summaryKey.textContent = formatKey(state.key, state.scale, t);
   if (summaryBpm && state.bpm) summaryBpm.textContent = String(state.bpm);
-  if (summaryScale && state.scale) summaryScale.textContent = state.scale;
-  if (summaryScaleName && state.scale) summaryScaleName.textContent = state.scale;
   if (summaryLufs && state.lufs != null) summaryLufs.textContent = state.lufs.toFixed(1);
   if (summaryPeak && state.peak_db != null) summaryPeak.textContent = t("job.peakDb", { value: state.peak_db.toFixed(1) });
   if (summaryDuration && state.duration) {
@@ -302,7 +526,6 @@ function applyStudioSummary(state) {
     summaryConfidence.appendChild(confSpan);
     summaryConfidence.style.setProperty("--confidence-pct", confidence);
     summaryConfidence.classList.remove("hidden");
-    summaryConfidenceLabel?.classList.remove("hidden");
   }
   const summaryDr = document.getElementById("summary-dr");
   const summaryDrLabel = document.getElementById("summary-dr-label");
@@ -324,6 +547,12 @@ function applyStudioSummary(state) {
   if (state.stem_presence != null) {
     applyStemPresenceCards(state.stem_presence);
   }
+  // The cards now show this job's numbers, so the note follows them (#923).
+  paintTrackLoudnessNote(state.job_id, {
+    remeasured: state.loudness_remeasured,
+    basis: state.loudness_basis,
+    version: state.loudness_version,
+  });
 }
 
 // Chains the on-demand vocal split onto a foreground job's completion (see
@@ -332,18 +561,37 @@ function applyStudioSummary(state) {
 // the already-done job. Best-effort: any failure just proceeds with the base
 // stems (the vocals lane), same as if the user had never asked for a split.
 async function finishDoneJob(state) {
-  const finalState = await runVocalSplitIfWanted(state);
+  finishingJobs.add(state.job_id);
+  let finalState;
+  try {
+    finalState = await runVocalSplitIfWanted(state);
+    // The open mode's lanes for the new song: its own selection unless a mode
+    // already chose (modeStems.js), never the Extract chips as they are now.
+    await prepareLayout(
+      finalState.job_id,
+      finalState.selected_stems || [],
+      (finalState.stems || []).filter((s) => s?.url).map((s) => s.name),
+      finalState.vocal_split || "none",
+      finalState.vocal_split_reason || null,
+    );
+  } finally {
+    finishingJobs.delete(state.job_id);
+  }
   wireUpAudio(
     finalState.job_id,
     finalState.stems || [],
     finalState.duration || 0,
     finalState.thumbnail,
-    finalState.mix_url ?? null,
     finalState.title || "",
     null,
     finalState.has_video ?? false,
   );
   initSections(finalState.job_id, finalState.sections, finalState.duration || 0);
+  // A song just separated has no tags yet, but the bar needs the song to add one.
+  initTimelineTags(finalState.job_id, finalState.timeline_tags, finalState.duration || 0);
+  // The card names the song and its band now, as it does when the track is
+  // opened from the library, rather than only after it is reopened (#699).
+  paintFinishedTrackNames(finalState.job_id);
 }
 
 function applyState(state) {
@@ -377,6 +625,20 @@ function applyState(state) {
       sectionsSource: state.sections_source,
       sourceUrl: jobSources.get(state.job_id) || (isForeground ? urlInput.value : ""),
       createdAt: state.created_at,
+      // So a track that has just finished importing already knows its artist
+      // and title (#699), rather than only once it is reopened from the library.
+      ...(state.audio_tags ? { audioTags: libraryAudioTags(state.audio_tags) } : {}),
+      // And its band, found by the server while the job ran, so the artist box
+      // and the Lyrics tab have it with no lookup of their own. A band already
+      // saved on the track is kept (see addTrackToLibrary).
+      ...(libraryArtist(state.artist) ? { artist: libraryArtist(state.artist) } : {}),
+      // The recording it was identified as, and the musical or film a
+      // soundtrack is from, on the same terms.
+      ...(libraryIdentity(state.identity) ? { identity: libraryIdentity(state.identity) } : {}),
+      ...(libraryWork(state.work) ? { work: libraryWork(state.work) } : {}),
+      // A server that sends "work" looked for it while the job ran, so the
+      // track never needs to ask it again (catalog.js backfillAudioTags).
+      ...(state.status === "done" && "work" in state ? { workChecked: true } : {}),
     });
   }
 
@@ -392,15 +654,6 @@ function applyState(state) {
   }
   if (state.bpm) bpmChip.textContent = t("job.bpmValue", { bpm: state.bpm });
   if (state.key) keyChip.textContent = state.key;
-  if (state.title || state.bpm || state.key || state.thumbnail) {
-    updateFooterTrack({
-      title: state.title,
-      thumbnail: state.thumbnail,
-      key: state.key,
-      bpm: state.bpm,
-      stemCount: state.stems ? state.stems.filter((s) => s.name !== "original").length : null,
-    });
-  }
   applyStudioSummary(state);
   // Stage label is owned by the phrase-rotation timer below; we don't
   // overwrite it from each SSE tick. The truthful backend stage goes
@@ -425,12 +678,20 @@ function applyState(state) {
     stopJobPolling();
     updateTrackStatus(state.job_id, "error");
     setWaveformLoading(false);
-    showError(state.error || t("job.unknownError"), state.error_detail);
+    const failure = importFailure(state);
+    const source = jobSources.get(state.job_id) || state.source_url;
+    showError(failure.message, failure.detail, {
+      retry: false,
+      // An upload has no link to fetch again: its message says to add the file.
+      action: isReimportableSource(source)
+        ? retryImportAction(source, { title: state.title, stems: state.selected_stems, vocalSplit: state.vocal_split_wanted }, state.job_id)
+        : null,
+    });
     // Also record it: the banner above is transient and the user may well
     // dismiss it before deciding to report anything.
     notifyFailure({
       kind: "import",
-      message: state.error || t("job.unknownError"),
+      message: failure.message,
       detail: state.error_detail || null,
       context: {
         jobId: state.job_id,
@@ -441,9 +702,11 @@ function applyState(state) {
       },
     });
     setForegroundJobId(null);
-  } else if (state.status === "cancelled") {
+  } else if (state.status === "cancelled" || state.status === "stopped") {
+    // "stopped" is a job put in the Trash while it ran (#748): it ends here the
+    // same way, but its row keeps saying so, since its files are kept.
     stopJobPolling();
-    updateTrackStatus(state.job_id, "cancelled");
+    updateTrackStatus(state.job_id, state.status);
     setWaveformLoading(false);
     jobBox.classList.add("hidden");
     setForegroundJobId(null);
@@ -576,9 +839,12 @@ async function postFileJob(file) {
   const fd = new FormData();
   fd.append("file", file);
   fd.append("stems", JSON.stringify([...selectedStems]));
+  fd.append("vocal_split", String(wantsVocalSplit()));
   const res = await fetch("/api/jobs", { method: "POST", body: fd });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.detail || res.statusText);
+  // A body that is not JSON (a proxy's error page) must not hide the status.
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(responseErrorMessage(res, data));
+  if (!data?.job_id) throw new Error("");
   return data.job_id;
 }
 
@@ -588,7 +854,6 @@ function registerUploadRow(jobId, file) {
   const title = sanitizeFilename(file.name);
   const sourceUrl = `local:${title}`;
   jobSources.set(jobId, sourceUrl);
-  jobVocalSplitModes.set(jobId, selectedStems.has("vocals") ? vocalSplitMode : "all");
   addTrackToLibrary({
     id: jobId,
     title,
@@ -605,6 +870,7 @@ function registerUploadRow(jobId, file) {
     peakDb: null,
     sourceUrl,
   });
+  armAutoOpen(jobId);
 }
 
 function sanitizeFilename(name) {
@@ -621,7 +887,9 @@ function sanitizeFilename(name) {
 // import form's URL path). Used by the library "Sync again" auto-restore to
 // re-download + re-separate a track whose backend audio was swept. Takes over
 // the studio like a normal import. Returns the new job id, or null on failure.
-export async function importFromUrl(url, { title, stems } = {}) {
+// `onRefused` hears the sentence shown when the server would not take it, so
+// Resync can say why a track did not come back.
+export async function importFromUrl(url, { title, stems, vocalSplit = false, onRefused = null } = {}) {
   if (!url || url.startsWith("local:")) return null; // local files can't auto-restore
   reset();
   setSubmitProcessing(true);
@@ -633,13 +901,21 @@ export async function importFromUrl(url, { title, stems } = {}) {
     const res = await fetch("/api/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, stems: stemSel }),
+      body: JSON.stringify({ url, stems: stemSel, vocal_split: vocalSplit && effectiveVocalSplitMode() === "split" }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || res.statusText);
-    jobId = data.job_id;
+    // A body that is not JSON (a proxy's error page) must not hide the status.
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(responseErrorMessage(res, data));
+    jobId = data?.job_id;
+    // An ok answer without an id has no reason to give: the toast says so.
+    if (!jobId) throw new Error("");
   } catch (err) {
-    showError(t("job.restoreFailed", { message: err.message }));
+    // The real error, whatever the toast can say about it.
+    console.error("[job] import for restore failed:", err);
+    const reason = errorReason(err);
+    const message = reason ? t("job.restoreFailed", { message: reason }) : t("job.restoreFailedNoReason");
+    showError(message, null, { retry: false, action: retryImportAction(url, { title, stems, vocalSplit }) });
+    onRefused?.(message);
     setSubmitProcessing(false);
     return null;
   }
@@ -682,30 +958,54 @@ export function wireJobForm() {
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
 
-    // An import must never take a loaded studio away from the user. With a
-    // track playing, the new job goes straight to the background: no player
-    // teardown, no loading overlay, no takeover when it finishes. It reports
-    // progress on its library row instead.
+    // An import never takes the studio, loaded or empty (#747). It runs in the
+    // background and reports on its library row and the queue; the card and the
+    // loading overlay stay as they are. If the studio is still empty when it
+    // finishes, catalog.js opens it then (see armAutoOpen).
     //
-    // An import already holding the foreground keeps it, too. Otherwise
-    // queueing a second track would point the studio overlay at a job that has
-    // not started, and the first import -- the one about to finish -- would no
-    // longer be the one that loads.
-    const background = studioHasTrack() || !!foregroundJobId;
-    if (background) {
-      // Deliberately NOT resetImportUi(): that closes the running import's
-      // event stream and drops its foreground claim, which would leave the job
-      // about to finish with nothing listening for its completion.
-      clearImportError();
-    } else {
-      reset();
-    }
+    // Deliberately NOT resetImportUi(): that closes the event stream of an
+    // import still holding the foreground (a "Sync again" restore), which would
+    // leave the job about to finish with nothing listening for its completion.
+    clearImportError();
     setSubmitProcessing(true);
 
     const fileInput = document.getElementById("fileInput");
     // Prefer _file cache: browsers (WKWebView, Chromium) silently clear
     // fileInput.files after a fetch() submission, breaking re-submits.
     const file = fileInput?._file ?? fileInput?.files?.[0] ?? null;
+
+    // The open song is already separated and the button is aimed at it (its
+    // own link in the box, or the upload it re-splits): it is never separated
+    // over again (#804). The chips become a version of the song, sharing its
+    // stems; only a stem it does not have yet is separated (versions.js).
+    let open = getCurrentTrackInfo();
+    const typed = urlInput.value.trim();
+    // The link of a finished song in the library that is not open: it opens,
+    // and the Extract below makes a version of it, rather than a new import
+    // that would replace it in the library (#804).
+    const known = !file && typed && open?.sourceUrl !== typed && !looksLikePlaylist(typed)
+      ? findDoneTrackBySource(typed)
+      : null;
+    if (known && known !== open?.id) {
+      await openTrackInStudio(known);
+      open = getCurrentTrackInfo();
+    }
+    const aimedAtOpen = !file && open?.status === "done"
+      && ((known && open.id === known)
+        || (typed ? typed === open.sourceUrl : submitBtn.dataset.resplitJob === open.id));
+    if (aimedAtOpen) {
+      const res = await extractAsVersion(
+        [...selectedStems],
+        wantsVocalSplit() ? "split" : "combined",
+        (text) => showTrackNote(text),
+        open.id,
+      );
+      setSubmitProcessing(false);
+      // Never a new import of a song already in the library: that replaced
+      // it (#804). Not handled means nothing was changed.
+      showTrackNote(res.handled ? res.text : t("versions.extractFailed"));
+      return;
+    }
 
     // A playlist is its own flow: expand, confirm the count, then queue every
     // track into a folder named after it. Nothing takes the studio.
@@ -718,12 +1018,10 @@ export function wireJobForm() {
     }
     // Several files dropped at once: upload them one after another. Parallel
     // uploads of several 400 MB bodies would thrash memory on both ends, and
-    // the endpoint takes exactly one file per request anyway. The first one
-    // takes the studio if it is free, exactly as a single import would; the
-    // rest queue behind it.
+    // the endpoint takes exactly one file per request anyway. All of them run
+    // in the background; the first to finish opens if the studio is still empty.
     const batch = fileInput?._files ?? null;
     if (batch && batch.length > 1) {
-      if (!background) setWaveformLoading(true, "Uploading…");
       let queued = 0;
       let failure = null;
       for (const item of batch) {
@@ -731,16 +1029,6 @@ export function wireJobForm() {
           const id = await postFileJob(item);
           registerUploadRow(id, item);
           queued += 1;
-          if (queued === 1 && !background) {
-            setCurrentJobId(id);
-            setForegroundJobId(id);
-            setCurrentTrack(id);
-            jobBox.classList.add("hidden");
-            jobCancelBtn.classList.add("hidden");
-            startPhraseRotation("queued");
-            lastStatus = "queued";
-            connectEvents(id);
-          }
         } catch (err) {
           failure = err;
           break; // a full queue will reject the rest too; stop asking
@@ -749,12 +1037,11 @@ export function wireJobForm() {
       setSubmitProcessing(false);
       fileInput._clear?.();
       if (failure) {
-        if (!queued && !background) {
-          setWaveformLoading(false);
-          setForegroundJobId(null);
-        }
+        console.error("[job] upload failed:", failure);
+        const reason = errorReason(failure);
+        const counts = { queued, total: batch.length };
         showError(
-          `Queued ${queued} of ${batch.length} files: ${failure.message}`,
+          reason ? t("job.batchFailed", { ...counts, message: reason }) : t("job.batchFailedNoReason", counts),
           null,
           { retry: false },
         );
@@ -779,20 +1066,6 @@ export function wireJobForm() {
       ? submitBtn.dataset.resplitTitle || t("job.processingTrackTitle")
       : (sanitized ?? (urlInput.value || t("job.processingTrackTitle")));
 
-    const postUrlText = document.getElementById("post-url-text");
-    if (postUrlText) postUrlText.textContent = displayTitle;
-
-    // Show overlay immediately for both paths. File uploads show "Uploading…"
-    // in the overlay phrase until the fetch completes and SSE takes over.
-    // Skipped entirely for a background import -- the overlay covers the
-    // studio, which is exactly what must not happen here.
-    if (!background) {
-      setWaveformLoading(true, file ? "Uploading…" : "");
-      if (file) {
-        lastStatus = "queued";
-      }
-    }
-
     let endpoint = "/api/jobs";
     let fetchInit;
     if (resplitJob) {
@@ -800,12 +1073,13 @@ export function wireJobForm() {
       fetchInit = {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ stems: [...selectedStems] }),
+        body: JSON.stringify({ stems: [...selectedStems], vocal_split: wantsVocalSplit() }),
       };
     } else if (file) {
       const fd = new FormData();
       fd.append("file", file);
       fd.append("stems", JSON.stringify([...selectedStems]));
+      fd.append("vocal_split", String(wantsVocalSplit()));
       fetchInit = { method: "POST", body: fd };
     } else {
       fetchInit = {
@@ -816,6 +1090,7 @@ export function wireJobForm() {
           // Backend uses this to decide whether to ffmpeg-amix a
           // "selected stems" track (mix.wav) at the end of the pipeline.
           stems: [...selectedStems],
+          vocal_split: wantsVocalSplit(),
         }),
       };
     }
@@ -828,13 +1103,15 @@ export function wireJobForm() {
     let newSourceUrl = sourceUrl;
     try {
       const res = await fetch(endpoint, fetchInit);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || res.statusText);
-      jobId = data.job_id;
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(responseErrorMessage(res, data));
+      jobId = data?.job_id;
+      if (!jobId) throw new Error("");
       if (data.source_url) newSourceUrl = data.source_url;
     } catch (err) {
-      if (file) jobBox.classList.add("hidden");
-      showError(t("job.startFailed", { message: err.message }));
+      console.error("[job] import failed to start:", err);
+      const reason = errorReason(err);
+      showError(reason ? t("job.startFailed", { message: reason }) : t("job.startFailedNoReason"));
       setSubmitProcessing(false);
       return;
     }
@@ -846,7 +1123,6 @@ export function wireJobForm() {
     // silently import the same file a second time.
     if (file) fileInput._clear?.();
     jobSources.set(jobId, newSourceUrl);
-    jobVocalSplitModes.set(jobId, selectedStems.has("vocals") ? vocalSplitMode : "all");
     addTrackToLibrary({
       id: jobId,
       title: displayTitle,
@@ -864,26 +1140,10 @@ export function wireJobForm() {
       sourceUrl: newSourceUrl,
     });
 
-    if (background) {
-      // No per-job stream: opening one per queued import would burn through
-      // the browser's ~6 connections per origin and starve stem loading. The
-      // shared queue stream drives the row, and catalog.js completes the
-      // library entry when the job leaves the queue.
-      if (postUrlText) postUrlText.textContent = "";
-      return;
-    }
-
-    setCurrentJobId(jobId);
-    setForegroundJobId(jobId);
-    setCurrentTrack(jobId);
-
-    // Keep job box hidden, overlay drives the UI. Start phrase rotation now
-    // that the job exists on the server.
-    jobBox.classList.add("hidden");
-    jobCancelBtn.classList.add("hidden");
-    startPhraseRotation("queued");
-    lastStatus = "queued";
-
-    connectEvents(jobId);
+    // No per-job stream: opening one per queued import would burn through the
+    // browser's ~6 connections per origin and starve stem loading. The shared
+    // queue stream drives the row, and catalog.js completes the library entry
+    // when the job leaves the queue.
+    armAutoOpen(jobId);
   });
 }
